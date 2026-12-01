@@ -29,3 +29,15 @@ service_principal = {
   # ]
   # role = "Key Vault Secrets Officer" # default
 }
+
+workload_identity = {
+  enable              = false
+  name                = "acme-prod-nullplatform-parameters"
+  resource_group_name = "acme-prod"
+  location            = "eastus"
+  oidc_issuer_url     = "https://eastus.oic.prod-aks.azure.com/00000000-0000-0000-0000-000000000000/00000000-0000-0000-0000-000000000000/"
+  # namespace            = "nullplatform-tools" # default
+  # service_account_name = "nullplatform-agent" # default
+  # key_vault_ids        = []
+  # role                 = "Key Vault Secrets Officer" # default
+}

@@ -6,7 +6,25 @@ resource "terraform_data" "validation" {
       condition     = !var.service_principal.enable || length(var.service_principal.key_vault_ids) > 0 || var.key_vault.enable
       error_message = "When service_principal.enable=true, scope the role to at least one vault: set service_principal.key_vault_ids and/or enable key_vault to create one."
     }
+    precondition {
+      condition     = !var.workload_identity.enable || length(var.workload_identity.key_vault_ids) > 0 || var.key_vault.enable
+      error_message = "When workload_identity.enable=true, scope the role to at least one vault: set workload_identity.key_vault_ids and/or enable key_vault to create one."
+    }
   }
+}
+
+module "workload_identity" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//infrastructure/azure/iam?ref=v9.22.0"
+  count  = var.workload_identity.enable ? 1 : 0
+
+  name                 = var.workload_identity.name
+  resource_group_name  = var.workload_identity.resource_group_name
+  location             = var.workload_identity.location
+  oidc_issuer_url      = var.workload_identity.oidc_issuer_url
+  namespace            = var.workload_identity.namespace
+  service_account_name = var.workload_identity.service_account_name
+  tags                 = var.workload_identity.tags
+  role_assignments     = local.workload_identity_role_assignments
 }
 
 # Resolve the existing service principal's object (principal) id from its client
