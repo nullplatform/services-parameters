@@ -1,10 +1,10 @@
 # Azure RBAC
 
 Minimum Azure permissions for `parameters/providers/azure-key-vault/`. The agent
-authenticates as an Azure AD **service principal** (client id + secret) and
-operates on secrets in a specific Key Vault. Scope the role assignment to the
-vault so the service principal cannot reach any secret outside this provider's
-domain.
+authenticates either as an Azure AD **service principal** (client id + secret) or,
+with AKS **Workload Identity**, as a user-assigned managed identity (no secret),
+and operates on secrets in a specific Key Vault. Scope the role assignment to the
+vault so the identity cannot reach any secret outside this provider's domain.
 
 This provider assumes the vault uses the **Azure RBAC** authorization model
 (`rbac_authorization_enabled = true`), not the legacy access-policy model.
@@ -89,6 +89,56 @@ permission on the service principal (to resolve its object id), `Owner` /
 `User Access Administrator` on the vault scope to create role assignments, and
 `Contributor` on the vault's resource group when `key_vault.enable = true`, plus a
 subscription (`ARM_SUBSCRIPTION_ID`) for the `azurerm` provider.
+
+---
+
+## Workload identity (`specs/requirements/`)
+
+With AKS Workload Identity there is no client secret: the pod's projected
+ServiceAccount token is exchanged for a Key Vault token through a federated
+credential on a user-assigned managed identity. Set `workload_identity.enable = true`
+and the module creates, through
+[`infrastructure/azure/iam`](https://github.com/nullplatform/tofu-modules/tree/main/infrastructure/azure/iam)
+from tofu-modules:
+
+- the user-assigned managed identity (`name`, `resource_group_name`, `location`);
+- a federated credential trusting `system:serviceaccount:<namespace>:<service_account_name>`
+  (default `nullplatform-tools:nullplatform-agent`) from the cluster's `oidc_issuer_url`;
+- one `Key Vault Secrets Officer` role assignment per vault in `key_vault_ids`,
+  plus the vault created via `key_vault` when that block is enabled too.
+
+| Output                           | Purpose                                                      |
+|----------------------------------|--------------------------------------------------------------|
+| `workload_identity_client_id`    | Agent module input `azure_client_id`                         |
+| `workload_identity_principal_id` | The RBAC principal the role assignments target (informational) |
+
+Wire it into the agent module:
+
+```hcl
+module "agent" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/agent?ref=vX.Y.Z"
+
+  cloud_provider          = "azure"
+  azure_workload_identity = true
+  azure_client_id         = module.azure_key_vault_requirements.workload_identity_client_id
+  azure_tenant_id         = module.azure_key_vault_requirements.tenant_id
+
+  # With the worker orchestrator, the parameters worker needs the label and the
+  # ServiceAccount too:
+  # worker_orchestrated_packages = ["containers", "parameters"]
+}
+```
+
+The agent module annotates its ServiceAccount with that client id, so the
+identity is the agent-wide default. If the agent already runs with a managed
+identity for other scopes, grant that identity the Key Vault role instead of
+creating a second one: the ServiceAccount carries a single client id.
+
+When the subject does not match (another namespace, or a worker pin with its own
+`serviceAccount`), `setup` and the worker report the exact issuer and subject the
+federated credential must trust. Applying this part needs `Managed Identity
+Contributor` on the resource group and `Owner` / `User Access Administrator` on
+the vault scope.
 
 ---
 
