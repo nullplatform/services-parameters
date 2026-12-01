@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Validates Azure Key Vault connection config and authenticates.
 #
-# Auth is a service-principal client-credentials OAuth2 flow against Azure AD,
+# Auth is a client-credentials OAuth2 flow against Azure AD, with either a
+# service-principal client secret or an AKS Workload Identity federated token,
 # done with curl against the REST API — no Azure CLI (and therefore no runtime
 # CLI install) is required. The client secret is URL-encoded from the environment
 # and sent in the token request body via stdin, so it never appears on argv.
@@ -39,44 +40,100 @@ AZ_VAULT_URL="https://${AZ_VAULT_NAME}.vault.azure.net"
 AZURE_CLIENT_ID=$(get_config_value --env AZURE_CLIENT_ID)
 AZURE_CLIENT_SECRET=$(get_config_value --env AZURE_CLIENT_SECRET)
 AZURE_TENANT_ID=$(get_config_value --env AZURE_TENANT_ID)
+AZURE_FEDERATED_TOKEN_FILE=$(get_config_value --env AZURE_FEDERATED_TOKEN_FILE)
+AZURE_AUTHORITY_HOST=$(get_config_value --env AZURE_AUTHORITY_HOST --default 'https://login.microsoftonline.com/')
+AZURE_AUTHORITY_HOST="${AZURE_AUTHORITY_HOST%/}"
+AZURE_AUTHORITY_NAME="${AZURE_AUTHORITY_HOST#*://}"
 
-if [ -z "$AZURE_CLIENT_ID" ] || [ -z "$AZURE_CLIENT_SECRET" ] || [ -z "$AZURE_TENANT_ID" ]; then
-  log error "❌ Azure service principal credentials not configured"
+if [ -n "$AZURE_CLIENT_SECRET" ]; then
+  AZ_AUTH_MODE="client_secret"
+elif [ -n "$AZURE_FEDERATED_TOKEN_FILE" ]; then
+  AZ_AUTH_MODE="workload_identity"
+else
+  AZ_AUTH_MODE=""
+fi
+
+if [ -z "$AZ_AUTH_MODE" ] || [ -z "$AZURE_CLIENT_ID" ] || [ -z "$AZURE_TENANT_ID" ]; then
+  log error "❌ Azure credentials not configured"
   log error ""
   log error "💡 Possible causes:"
-  log error "   • AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID are not all set in the agent runtime"
+  log error "   • AZURE_CLIENT_ID / AZURE_TENANT_ID are not both set in the agent runtime"
+  log error "   • Neither AZURE_CLIENT_SECRET nor AZURE_FEDERATED_TOKEN_FILE is set"
   log error ""
   log error "🔧 How to fix:"
-  log error "   • Set all three env vars (the client secret is sensitive — env only, never provider config)"
+  log error "   • Service principal: set AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and AZURE_TENANT_ID (the client secret is sensitive — env only, never provider config)"
+  log error "   • AKS Workload Identity: run the agent with azure_workload_identity = true, so the webhook injects AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE"
   exit 1
 fi
+
+if [ "$AZ_AUTH_MODE" = "workload_identity" ] && [ ! -r "$AZURE_FEDERATED_TOKEN_FILE" ]; then
+  log error "❌ Azure federated token file is not readable: $AZURE_FEDERATED_TOKEN_FILE"
+  log error ""
+  log error "💡 Possible causes:"
+  log error "   • The agent pod is missing the label azure.workload.identity/use = \"true\""
+  log error "   • The ServiceAccount token projection was not mounted by the workload identity webhook"
+  log error ""
+  log error "🔧 How to fix:"
+  log error "   • Enable azure_workload_identity in the agent module and restart the agent pod"
+  exit 1
+fi
+
+akv_token_claim() {
+  local payload
+  payload=$(cut -d. -f2 < "$1" | tr '_-' '/+')
+  case $(( ${#payload} % 4 )) in
+    2) payload="${payload}==" ;;
+    3) payload="${payload}=" ;;
+  esac
+  printf '%s' "$payload" | base64 -d 2>/dev/null | jq -r --arg c "$2" '.[$c] // ""' 2>/dev/null || true
+}
 
 # Build the token request body. The client secret is URL-encoded straight from
 # the environment via jq (env.*), so it never lands on argv; the whole body is
 # sent to curl on stdin.
 token_body="grant_type=client_credentials&scope=https%3A%2F%2Fvault.azure.net%2F.default"
 token_body="${token_body}&client_id=$(jq -rn 'env.AZURE_CLIENT_ID | @uri')"
-token_body="${token_body}&client_secret=$(jq -rn 'env.AZURE_CLIENT_SECRET | @uri')"
+if [ "$AZ_AUTH_MODE" = "workload_identity" ]; then
+  token_body="${token_body}&client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer"
+  token_body="${token_body}&client_assertion=$(jq -rn --rawfile t "$AZURE_FEDERATED_TOKEN_FILE" '$t | rtrimstr("\n") | @uri')"
+else
+  token_body="${token_body}&client_secret=$(jq -rn 'env.AZURE_CLIENT_SECRET | @uri')"
+fi
 
 token_file=$(mktemp)
 http_code=$(curl -s -o "$token_file" -w '%{http_code}' \
-  -X POST "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+  -X POST "${AZURE_AUTHORITY_HOST}/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   --data @- <<<"$token_body") || http_code="000"
 token_resp=$(cat "$token_file")
 rm -f "$token_file"
 
-if [ "$http_code" != "200" ]; then
+if [ "$http_code" != "200" ] && [ "$AZ_AUTH_MODE" = "workload_identity" ]; then
+  log error "❌ Azure workload identity authentication failed (HTTP $http_code)"
+  log error ""
+  log error "💡 Possible causes:"
+  log error "   • The managed identity $AZURE_CLIENT_ID has no federated credential for this issuer and subject"
+  log error "   • AZURE_CLIENT_ID / AZURE_TENANT_ID point to another identity or tenant"
+  log error "   • The token endpoint ($AZURE_AUTHORITY_NAME) is unreachable from the agent"
+  log error ""
+  log error "🔧 How to fix:"
+  log error "   • Create a federated credential on the managed identity that trusts:"
+  log error "     issuer:  $(akv_token_claim "$AZURE_FEDERATED_TOKEN_FILE" iss)"
+  log error "     subject: $(akv_token_claim "$AZURE_FEDERATED_TOKEN_FILE" sub)"
+elif [ "$http_code" != "200" ]; then
   log error "❌ Azure service principal authentication failed (HTTP $http_code)"
   log error ""
   log error "💡 Possible causes:"
   log error "   • AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID are wrong or the secret expired"
-  log error "   • The token endpoint (login.microsoftonline.com) is unreachable from the agent"
+  log error "   • The token endpoint ($AZURE_AUTHORITY_NAME) is unreachable from the agent"
   log error ""
   log error "🔧 How to fix:"
   log error "   • Verify the service principal credentials passed to the agent"
+fi
+
+if [ "$http_code" != "200" ]; then
   if [ "$http_code" = "000" ]; then
-    log error "Underlying error: could not connect to login.microsoftonline.com — no HTTP response (the agent has no network egress to Azure AD; this endpoint cannot be reached via a private endpoint)"
+    log error "Underlying error: could not connect to $AZURE_AUTHORITY_NAME — no HTTP response (the agent has no network egress to Azure AD; this endpoint cannot be reached via a private endpoint)"
   else
     log error "Underlying error: $(echo "$token_resp" | jq -r '.error_description // .error // "unknown error"' 2>/dev/null | head -1)"
   fi
@@ -88,7 +145,7 @@ if [ -z "$AZ_ACCESS_TOKEN" ]; then
   log error "❌ Azure token endpoint returned no access_token"
   log error ""
   log error "🔧 How to fix:"
-  log error "   • Confirm the service principal has a valid client secret and the scope https://vault.azure.net/.default"
+  log error "   • Confirm the identity $AZURE_CLIENT_ID can request the scope https://vault.azure.net/.default"
   exit 1
 fi
 

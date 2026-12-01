@@ -115,7 +115,12 @@ The shape of `$CONTEXT.provider.attributes` for each provider:
 }
 ```
 
-Authentication is a service-principal client-credentials OAuth2 flow against Azure AD, done with `curl` against the REST API (no Azure CLI): `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and `AZURE_TENANT_ID` come from the agent environment, never from provider config.
+Authentication is a client-credentials OAuth2 flow against Azure AD, done with `curl` against the REST API (no Azure CLI). Credentials come from the agent environment, never from provider config, in one of two modes:
+
+- **Service principal**: `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and `AZURE_TENANT_ID`.
+- **AKS Workload Identity**: with `azure_workload_identity = true` in the agent module, the workload identity webhook injects `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_AUTHORITY_HOST` and `AZURE_FEDERATED_TOKEN_FILE`, and `setup` exchanges the projected token for a Key Vault token. The managed identity needs a federated credential for `system:serviceaccount:<namespace>:<service_account>` against the cluster's OIDC issuer.
+
+When both `AZURE_CLIENT_SECRET` and `AZURE_FEDERATED_TOKEN_FILE` are set, the client secret wins.
 
 ### `gcp-secret-manager`
 
