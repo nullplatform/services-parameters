@@ -22,7 +22,7 @@ RUN arch=$([ "${TARGETARCH:-amd64}" = "amd64" ] && echo x64 || echo "$TARGETARCH
     && bun build --compile --target="bun-linux-${arch}-musl" src/main.ts --outfile /out/worker
 
 # ── stage 2: the runtime ──────────────────────────────────────────────────────
-FROM alpine:3.24
+FROM alpine:3.25
 # bun's musl binary links libstdc++/libgcc; the backends are reached over HTTPS.
 RUN apk upgrade --no-cache \
     && apk add --no-cache libstdc++ libgcc ca-certificates \
