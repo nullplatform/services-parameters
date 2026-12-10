@@ -5,6 +5,15 @@ point. Everything below is the history of
 [nullplatform/parameters-provider](https://github.com/nullplatform/parameters-provider),
 where this package lived until it moved here to ship as a worker image.
 
+## [1.3.0](https://github.com/nullplatform/services-parameters/compare/v1.2.0...v1.3.0) (2026-12-10)
+
+
+### Features
+
+* **azure-key-vault:** authenticate with AKS Workload Identity ([75a6110](https://github.com/nullplatform/services-parameters/commit/75a61109580ef09c7d050583bfeef5bce13b6313))
+* **azure-key-vault:** authenticate with AKS Workload Identity ([8a4a5ec](https://github.com/nullplatform/services-parameters/commit/8a4a5ec60a81072b1b24899c19251fbba7cddbf3))
+* **azure-key-vault:** create the workload identity in the requirements spec ([f5fd77b](https://github.com/nullplatform/services-parameters/commit/f5fd77b43be32c8c3852eb94fc26d63d0de96a84))
+
 ## [1.2.0](https://github.com/nullplatform/services-parameters/compare/v1.1.1...v1.2.0) (2026-11-25)
 
 
