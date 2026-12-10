@@ -61,6 +61,81 @@ variable "service_principal" {
   }
 }
 
+variable "workload_identity" {
+  description = <<-EOT
+    Optionally create a user-assigned managed identity for AKS Workload Identity
+    and grant it access to one or more Key Vaults via Azure RBAC, through the
+    tofu-modules infrastructure/azure/iam module. No client secret exists: the
+    agent (or the parameters worker) exchanges its projected ServiceAccount token
+    for this identity through the federated credential created here.
+    Independent of var.service_principal and var.key_vault: when key_vault is
+    enabled too, the created vault is added to this identity's RBAC scope.
+    Wire the client_id output into the agent module as azure_client_id with
+    azure_workload_identity = true.
+    Fields:
+      enable               — set true to create the identity and its role assignments.
+      name                 — managed identity name (required when enable=true).
+      resource_group_name  — resource group for the identity (required when enable=true).
+      location             — Azure region for the identity (required when enable=true).
+      oidc_issuer_url      — the AKS cluster's OIDC issuer URL (required when enable=true).
+      namespace            — namespace of the ServiceAccount to federate. Default
+                             "nullplatform-tools", the agent's.
+      service_account_name — ServiceAccount to federate. Default "nullplatform-agent";
+                             with the worker orchestrator, the pin's serviceAccount.
+      key_vault_ids        — resource IDs of the Key Vaults to grant access to;
+                             combined with a vault created via var.key_vault.
+      role                 — RBAC role assigned on each vault. Default
+                             "Key Vault Secrets Officer".
+      tags                 — optional tags for the managed identity.
+  EOT
+  type = object({
+    enable               = bool
+    name                 = optional(string, "")
+    resource_group_name  = optional(string, "")
+    location             = optional(string, "")
+    oidc_issuer_url      = optional(string, "")
+    namespace            = optional(string, "nullplatform-tools")
+    service_account_name = optional(string, "nullplatform-agent")
+    key_vault_ids        = optional(list(string), [])
+    role                 = optional(string, "Key Vault Secrets Officer")
+    tags                 = optional(map(string), {})
+  })
+  default = {
+    enable = false
+  }
+
+  validation {
+    condition = !var.workload_identity.enable || alltrue([
+      var.workload_identity.name != "",
+      var.workload_identity.resource_group_name != "",
+      var.workload_identity.location != "",
+      var.workload_identity.oidc_issuer_url != "",
+    ])
+    error_message = "workload_identity.name, resource_group_name, location and oidc_issuer_url are required when workload_identity.enable=true."
+  }
+
+  validation {
+    condition     = !var.workload_identity.enable || can(regex("^https://", var.workload_identity.oidc_issuer_url))
+    error_message = "workload_identity.oidc_issuer_url must be the AKS cluster's https OIDC issuer URL."
+  }
+
+  validation {
+    condition = !var.workload_identity.enable || alltrue([
+      for id in var.workload_identity.key_vault_ids :
+      can(regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.KeyVault/vaults/[^/]+$", id))
+    ])
+    error_message = "Each workload_identity.key_vault_ids entry must be a full Key Vault resource ID (/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.KeyVault/vaults/<name>), so the role assignment is scoped to the vault and not a broader scope."
+  }
+
+  validation {
+    condition = !var.workload_identity.enable || contains(
+      ["Key Vault Secrets Officer", "Key Vault Secrets User", "Key Vault Reader"],
+      var.workload_identity.role
+    )
+    error_message = "workload_identity.role must be a Key Vault data-plane role (Key Vault Secrets Officer / Secrets User / Reader); management roles like Owner or Contributor are not allowed."
+  }
+}
+
 variable "key_vault" {
   description = <<-EOT
     Optionally create the Azure Key Vault this provider stores parameters in.

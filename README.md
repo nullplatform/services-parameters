@@ -80,9 +80,13 @@ worker:
   Vault Kubernetes auth role. Point the pin's `serviceAccount` at the agent's
   ServiceAccount, or at a dedicated one bound to the same role. When Vault runs
   in another cluster, its `auth/kubernetes` validates that cluster's tokens: give
-  this one its own mount and set it in `setup.auth_path`. Azure Key Vault
-  authenticates with the service principal in the provider config, so it needs
-  nothing here.
+  this one its own mount and set it in `setup.auth_path`. Azure Key Vault takes
+  its identity from the worker's environment, never from the provider config:
+  with AKS Workload Identity (the agent module's `azure_workload_identity`, with
+  `parameters` in `worker_orchestrated_packages`) the webhook injects it and the
+  managed identity needs a federated credential for the pin's ServiceAccount;
+  with a service principal, set `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` and
+  `AZURE_TENANT_ID` under `worker.defaults.env` or on the pin.
 - **`AWS_REGION`.** The AWS providers read it from the environment. The worker
   does not inherit the agent's environment, so set it under `worker.defaults.env`
   or on the pin.

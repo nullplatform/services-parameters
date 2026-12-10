@@ -1,5 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { azureKeyVault, secretNameOf, type SecretsLike } from "../src/providers/azure-key-vault/index";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ClientSecretCredential, WorkloadIdentityCredential } from "@azure/identity";
+import {
+  azureKeyVault,
+  credentialOf,
+  identityOf,
+  secretNameOf,
+  tokenClaim,
+  type AzureIdentity,
+  type SecretsLike,
+} from "../src/providers/azure-key-vault/index";
 import { fakeContext, requestFor } from "./support";
 
 const restError = (statusCode: number): Error => Object.assign(new Error(`HTTP ${statusCode}`), { statusCode });
@@ -45,9 +57,13 @@ const open = async (
 ) => {
   const fake = fakeSecrets(behaviour);
   const urls: string[] = [];
+  const identities: AzureIdentity[] = [];
   const provider = azureKeyVault({
     clients: {
-      credential: () => ({ getToken: async () => null }),
+      credential: (identity) => {
+        identities.push(identity);
+        return { getToken: async () => null };
+      },
       secrets: (url) => {
         urls.push(url);
         return fake.secrets;
@@ -60,8 +76,24 @@ const open = async (
     provider: { specification_slug: "azure-key-vault", attributes },
   });
   const { context, lines } = fakeContext();
-  return { session: await provider.open(request, context), request, calls: fake.calls, urls, lines };
+  return { session: await provider.open(request, context), request, calls: fake.calls, urls, lines, identities };
 };
+
+const ISSUER = "https://oidc.example.com/tenant-xyz/";
+const SUBJECT = "system:serviceaccount:nullplatform-tools:nullplatform-agent";
+
+function federatedTokenFile(): string {
+  const payload = Buffer.from(JSON.stringify({ iss: ISSUER, sub: SUBJECT })).toString("base64url");
+  const path = join(mkdtempSync(join(tmpdir(), "akv-wi-")), "azure-identity-token");
+  writeFileSync(path, `eyJhbGciOiJSUzI1NiJ9.${payload}.sig\n`);
+  return path;
+}
+
+const workloadEnv = (tokenFile: string): Record<string, string> => ({
+  AZURE_CLIENT_ID: "mi-cid",
+  AZURE_TENANT_ID: "tid",
+  AZURE_FEDERATED_TOKEN_FILE: tokenFile,
+});
 
 describe("azure-key-vault", () => {
   test("the secret's name is the application, the scope, the dimensions and the parameter, dash-joined, slug-free", () => {
@@ -150,6 +182,86 @@ describe("azure-key-vault", () => {
       { external_id: "application-4-DB-PASSWORD-42" },
     );
     await expect(refused.session.delete(refused.request)).rejects.toMatchObject({ code: "DELETE_FAILED" });
+  });
+});
+
+describe("the Key Vault identity", () => {
+  test("a client secret is the service principal, and wins over a federated token", () => {
+    expect(identityOf(ENV)).toEqual({ kind: "client_secret", tenantId: "tid", clientId: "cid", clientSecret: "csec" });
+    expect(identityOf({ ...ENV, AZURE_FEDERATED_TOKEN_FILE: "/var/run/token" }).kind).toBe("client_secret");
+  });
+
+  test("without a client secret, the federated token is workload identity, with the authority host when set", () => {
+    expect(identityOf(workloadEnv("/var/run/token"))).toEqual({
+      kind: "workload_identity",
+      tenantId: "tid",
+      clientId: "mi-cid",
+      tokenFilePath: "/var/run/token",
+    });
+    expect(
+      identityOf({ ...workloadEnv("/var/run/token"), AZURE_AUTHORITY_HOST: "https://login.example.cloud/" }),
+    ).toMatchObject({ authorityHost: "https://login.example.cloud/" });
+  });
+
+  test("neither a secret nor a federated token, or no client or tenant id, is MISSING_CREDENTIALS", () => {
+    expect(() => identityOf({ AZURE_CLIENT_ID: "cid", AZURE_TENANT_ID: "tid" })).toThrow(
+      expect.objectContaining({ code: "MISSING_CREDENTIALS" }),
+    );
+    expect(() => identityOf({ AZURE_TENANT_ID: "tid", AZURE_FEDERATED_TOKEN_FILE: "/var/run/token" })).toThrow(
+      expect.objectContaining({ code: "MISSING_CREDENTIALS" }),
+    );
+  });
+
+  test("each identity gets the SDK credential it names", () => {
+    expect(credentialOf(identityOf(ENV))).toBeInstanceOf(ClientSecretCredential);
+    expect(credentialOf(identityOf(workloadEnv(federatedTokenFile())))).toBeInstanceOf(WorkloadIdentityCredential);
+  });
+
+  test("open hands the workload identity to the credential", async () => {
+    const tokenFile = federatedTokenFile();
+    const { identities, urls } = await open({}, {}, workloadEnv(tokenFile));
+    expect(identities).toEqual([
+      { kind: "workload_identity", tenantId: "tid", clientId: "mi-cid", tokenFilePath: tokenFile },
+    ]);
+    expect(urls).toEqual(["https://kv-acme.vault.azure.net"]);
+  });
+
+  test("an unreadable federated token file is FEDERATED_TOKEN_UNREADABLE", async () => {
+    await expect(open({}, {}, workloadEnv("/nonexistent/azure-identity-token"))).rejects.toMatchObject({
+      code: "FEDERATED_TOKEN_UNREADABLE",
+    });
+  });
+
+  test("a failure under workload identity names the issuer and subject the federated credential must trust", async () => {
+    const refused = await open(
+      {
+        setSecret: async () => {
+          throw restError(401);
+        },
+      },
+      {},
+      workloadEnv(federatedTokenFile()),
+    );
+    const failure = await refused.session.store(refused.request).catch((error: Error) => error);
+    expect(failure).toMatchObject({ code: "STORE_FAILED" });
+    expect((failure as Error).message).toContain(`issuer ${ISSUER} and subject ${SUBJECT}`);
+  });
+
+  test("a failure under a client secret does not mention federated credentials", async () => {
+    const refused = await open({
+      setSecret: async () => {
+        throw restError(401);
+      },
+    });
+    const failure = await refused.session.store(refused.request).catch((error: Error) => error);
+    expect((failure as Error).message).not.toContain("federated credential");
+  });
+
+  test("a token's claim is read from its payload, and is empty when the token is not a JWT", () => {
+    const payload = Buffer.from(JSON.stringify({ iss: ISSUER })).toString("base64url");
+    expect(tokenClaim(`h.${payload}.s`, "iss")).toBe(ISSUER);
+    expect(tokenClaim(`h.${payload}.s`, "sub")).toBe("");
+    expect(tokenClaim("not-a-jwt", "iss")).toBe("");
   });
 });
 

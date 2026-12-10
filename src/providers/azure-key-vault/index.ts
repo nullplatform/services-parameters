@@ -7,7 +7,9 @@
  * purges, best effort, so the name is free again.
  */
 
-import { ClientSecretCredential, type TokenCredential } from "@azure/identity";
+import { constants } from "node:fs";
+import { access, readFile } from "node:fs/promises";
+import { ClientSecretCredential, WorkloadIdentityCredential, type TokenCredential } from "@azure/identity";
 import { SecretClient } from "@azure/keyvault-secrets";
 import type { Context } from "@nullplatform/plugin";
 import { handleOf, type ParameterRequest } from "../../context";
@@ -31,9 +33,93 @@ export interface SecretsLike {
   purgeDeletedSecret(name: string): Promise<void>;
 }
 
+export type AzureIdentity =
+  | { kind: "client_secret"; tenantId: string; clientId: string; clientSecret: string }
+  | { kind: "workload_identity"; tenantId: string; clientId: string; tokenFilePath: string; authorityHost?: string };
+
 export interface KeyVaultClients {
-  credential: (tenantId: string, clientId: string, clientSecret: string) => TokenCredential;
+  credential: (identity: AzureIdentity) => TokenCredential;
   secrets: (vaultUrl: string, credential: TokenCredential) => SecretsLike;
+}
+
+export const credentialOf = (identity: AzureIdentity): TokenCredential =>
+  identity.kind === "client_secret"
+    ? new ClientSecretCredential(identity.tenantId, identity.clientId, identity.clientSecret)
+    : new WorkloadIdentityCredential({
+        tenantId: identity.tenantId,
+        clientId: identity.clientId,
+        tokenFilePath: identity.tokenFilePath,
+        ...(identity.authorityHost ? { authorityHost: identity.authorityHost } : {}),
+      });
+
+export function identityOf(env: Record<string, string | undefined>): AzureIdentity {
+  const {
+    AZURE_CLIENT_ID: clientId,
+    AZURE_CLIENT_SECRET: clientSecret,
+    AZURE_TENANT_ID: tenantId,
+    AZURE_FEDERATED_TOKEN_FILE: tokenFilePath,
+    AZURE_AUTHORITY_HOST: authorityHost,
+  } = env;
+  if (clientId && tenantId && clientSecret) {
+    return { kind: "client_secret", tenantId, clientId, clientSecret };
+  }
+  if (clientId && tenantId && tokenFilePath) {
+    return {
+      kind: "workload_identity",
+      tenantId,
+      clientId,
+      tokenFilePath,
+      ...(authorityHost ? { authorityHost } : {}),
+    };
+  }
+  throw new Failure("MISSING_CREDENTIALS", {
+    what: "Azure credentials not configured",
+    causes: [
+      "AZURE_CLIENT_ID / AZURE_TENANT_ID are not both set in the worker's environment",
+      "Neither AZURE_CLIENT_SECRET nor AZURE_FEDERATED_TOKEN_FILE is set",
+    ],
+    fixes: [
+      "Service principal: set AZURE_CLIENT_ID, AZURE_CLIENT_SECRET and AZURE_TENANT_ID (the client secret is sensitive: env only, never provider config)",
+      'AKS Workload Identity: run the worker with the label azure.workload.identity/use = "true" and a ServiceAccount annotated with the managed identity\'s client id, so the webhook injects AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE',
+    ],
+  });
+}
+
+export function tokenClaim(token: string, claim: string): string {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    const value = payload[claim];
+    return typeof value === "string" ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+async function identityCausesOf(identity: AzureIdentity): Promise<string[]> {
+  if (identity.kind !== "workload_identity") {
+    return [];
+  }
+  try {
+    await access(identity.tokenFilePath, constants.R_OK);
+  } catch {
+    throw new Failure("FEDERATED_TOKEN_UNREADABLE", {
+      what: `Azure federated token file is not readable: ${identity.tokenFilePath}`,
+      causes: [
+        'The worker pod is missing the label azure.workload.identity/use = "true"',
+        "The ServiceAccount token projection was not mounted by the workload identity webhook",
+      ],
+      fixes: [
+        "List the parameters package in the agent's worker_orchestrated_packages with azure_workload_identity enabled",
+      ],
+    });
+  }
+  const token = (await readFile(identity.tokenFilePath, "utf8")).trim();
+  return [
+    `The managed identity ${identity.clientId} has no federated credential for issuer ${tokenClaim(token, "iss")} and subject ${tokenClaim(token, "sub")}`,
+  ];
 }
 
 export interface KeyVaultOptions {
@@ -63,6 +149,7 @@ class KeyVaultSession implements Session {
     private readonly vaultName: string,
     private readonly vaultUrl: string,
     private readonly context: Context,
+    private readonly identityCauses: string[] = [],
   ) {}
 
   async store(request: ParameterRequest) {
@@ -86,6 +173,7 @@ class KeyVaultSession implements Session {
         causes: [
           `The service principal lacks Set permission on ${this.vaultName}`,
           "The vault firewall blocks the caller, or the token expired",
+          ...this.identityCauses,
         ],
         fixes: ["Confirm the SP has the Key Vault Secrets Officer role on the vault"],
         underlying: messageOf(error),
@@ -124,6 +212,7 @@ class KeyVaultSession implements Session {
         causes: [
           `The service principal lacks Get permission on vault ${this.vaultName}`,
           "The vault firewall blocks the caller, or the token expired",
+          ...this.identityCauses,
         ],
         fixes: ["Confirm the SP has the Key Vault Secrets Officer role on the vault"],
         underlying: messageOf(error),
@@ -151,6 +240,7 @@ class KeyVaultSession implements Session {
         causes: [
           `The service principal lacks Delete permission on vault ${this.vaultName}`,
           "The vault firewall blocks the caller, or the token expired",
+          ...this.identityCauses,
         ],
         fixes: ["Confirm the SP has the Key Vault Secrets Officer role on the vault"],
         underlying: messageOf(error),
@@ -186,7 +276,7 @@ class KeyVaultSession implements Session {
 
 export function azureKeyVault(options: KeyVaultOptions = {}): Provider {
   const clients = options.clients ?? {
-    credential: (tenantId, clientId, clientSecret) => new ClientSecretCredential(tenantId, clientId, clientSecret),
+    credential: credentialOf,
     secrets: (vaultUrl, credential) => new SecretClient(vaultUrl, credential),
   };
   const env = options.env ?? process.env;
@@ -208,20 +298,15 @@ export function azureKeyVault(options: KeyVaultOptions = {}): Provider {
         });
       }
       // The service principal's credentials are sensitive: the environment only, never the provider's attributes.
-      const { AZURE_CLIENT_ID: clientId, AZURE_CLIENT_SECRET: clientSecret, AZURE_TENANT_ID: tenantId } = env;
-      if (!clientId || !clientSecret || !tenantId) {
-        throw new Failure("MISSING_CREDENTIALS", {
-          what: "Azure service principal credentials not configured",
-          causes: ["AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID are not all set in the agent runtime"],
-          fixes: ["Set all three env vars (the client secret is sensitive: env only, never provider config)"],
-        });
-      }
+      const identity = identityOf(env);
+      const identityCauses = await identityCausesOf(identity);
       const vaultUrl = `https://${vaultName}.vault.azure.net`;
       return new KeyVaultSession(
-        clients.secrets(vaultUrl, clients.credential(tenantId, clientId, clientSecret)),
+        clients.secrets(vaultUrl, clients.credential(identity)),
         vaultName,
         vaultUrl,
         context,
+        identityCauses,
       );
     },
   };
