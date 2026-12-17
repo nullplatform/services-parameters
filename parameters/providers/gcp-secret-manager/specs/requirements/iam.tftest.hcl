@@ -125,7 +125,7 @@ run "cross_project_pool_looks_up_the_pool_project_number" {
   }
 
   override_data {
-    target = data.google_project.workload_pool[0]
+    target = data.google_project.workload_pool
     values = {
       number = "999999999999"
     }
