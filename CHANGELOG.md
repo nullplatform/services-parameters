@@ -5,6 +5,13 @@ point. Everything below is the history of
 [nullplatform/parameters-provider](https://github.com/nullplatform/parameters-provider),
 where this package lived until it moved here to ship as a worker image.
 
+## [1.3.1](https://github.com/nullplatform/services-parameters/compare/v1.3.0...v1.3.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** bump alpine from 3.24 to 3.25 ([1cf16b1](https://github.com/nullplatform/services-parameters/commit/1cf16b1eac41d6278fe1b0983e1d3c0dc752894d))
+
 ## [1.3.0](https://github.com/nullplatform/services-parameters/compare/v1.2.0...v1.3.0) (2026-12-10)
 
 
